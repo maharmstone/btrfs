@@ -2536,6 +2536,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
         if (fileref) {
             LONG oc = InterlockedDecrement(&fileref->open_count);
+            InterlockedDecrement(&fcb->open_count);
 #ifdef DEBUG_FCB_REFCOUNTS
             ERR("fileref %p: open_count now %i\n", fileref, oc);
 #endif
