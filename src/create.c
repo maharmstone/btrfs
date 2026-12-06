@@ -3206,8 +3206,20 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
             goto end;
         }
 
-        IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess,
-                         FileObject, &fileref->fcb->share_access);
+        ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
+        if (fileref->fcb->open_count > 0) {
+            Status = IoCheckShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess,
+                                        FileObject, &fileref->fcb->share_access, true);
+            if (!NT_SUCCESS(Status)) {
+                ExReleaseResourceLite(fileref->fcb->Header.Resource);
+                free_fileref(fileref);
+                goto end;
+            }
+        } else
+            IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess,
+                             FileObject, &fileref->fcb->share_access);
+        InterlockedIncrement(&fileref->fcb->open_count);
+        ExReleaseResourceLite(fileref->fcb->Header.Resource);
     } else {
         ACCESS_MASK granted_access;
 
@@ -3253,7 +3265,19 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
             goto end;
         }
 
-        IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
+        ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
+        if (fileref->fcb->open_count > 0) {
+            Status = IoCheckShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess,
+                                        FileObject, &fileref->fcb->share_access, true);
+            if (!NT_SUCCESS(Status)) {
+                ExReleaseResourceLite(fileref->fcb->Header.Resource);
+                free_fileref(fileref);
+                goto end;
+            }
+        } else
+            IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
+        InterlockedIncrement(&fileref->fcb->open_count);
+        ExReleaseResourceLite(fileref->fcb->Header.Resource);
 
         send_notification_fileref(fileref, options & FILE_DIRECTORY_FILE ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED, NULL);
         queue_notification_fcb(fileref->parent, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
@@ -3267,6 +3291,11 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
         Status = STATUS_INSUFFICIENT_RESOURCES;
         fileref->deleted = true;
         fileref->fcb->deleted = true;
+
+        ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
+        IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
+        InterlockedDecrement(&fileref->fcb->open_count);
+        ExReleaseResourceLite(fileref->fcb->Header.Resource);
 
         if (stream.Length == 0) {
             ExAcquireResourceExclusiveLite(parfileref->fcb->Header.Resource, true);
@@ -3324,6 +3353,16 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
                 ERR("set_reparse_point2 returned %08lx\n", Status);
                 fileref->deleted = true;
                 fileref->fcb->deleted = true;
+
+                ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
+                IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
+                InterlockedDecrement(&fileref->fcb->open_count);
+                ExReleaseResourceLite(fileref->fcb->Header.Resource);
+
+                InterlockedDecrement(&fileref->open_count);
+                InterlockedDecrement(&Vcb->open_files);
+                FileObject->FsContext2 = NULL;
+                ExFreePool(ccb);
 
                 if (stream.Length == 0) {
                     ExAcquireResourceExclusiveLite(parfileref->fcb->Header.Resource, true);
@@ -3959,9 +3998,29 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
 
     ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
 
-    Status = IoCheckShareAccess(ctx->granted_access, IrpSp->Parameters.Create.ShareAccess,
-                                FileObject, &ctx->fileref->fcb->share_access,
-                                true);
+    {
+        bool skip_share_lock = ExIsResourceAcquiredExclusiveLite(ctx->fileref->fcb->Header.Resource);
+
+        if (!skip_share_lock)
+            ExAcquireResourceExclusiveLite(ctx->fileref->fcb->Header.Resource, true);
+
+        if (ctx->fileref->fcb->open_count > 0) {
+            Status = IoCheckShareAccess(ctx->granted_access, IrpSp->Parameters.Create.ShareAccess,
+                                        FileObject, &ctx->fileref->fcb->share_access,
+                                        true);
+        } else {
+            IoSetShareAccess(ctx->granted_access, IrpSp->Parameters.Create.ShareAccess,
+                             FileObject, &ctx->fileref->fcb->share_access);
+            Status = STATUS_SUCCESS;
+        }
+
+        if (NT_SUCCESS(Status))
+            InterlockedIncrement(&ctx->fileref->fcb->open_count);
+
+        if (!skip_share_lock)
+            ExReleaseResourceLite(ctx->fileref->fcb->Header.Resource);
+    }
+
     if (!NT_SUCCESS(Status)) {
         if (Status != STATUS_SHARING_VIOLATION)
             WARN("IoCheckShareAccess failed, returning %08lx\n", Status);
@@ -3972,7 +4031,16 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
         Status = open_file3(Vcb, Irp, ctx->granted_access, ctx->fileref, &rollback);
 
         if (!NT_SUCCESS(Status)) {
+            bool skip_share_lock = ExIsResourceAcquiredExclusiveLite(ctx->fileref->fcb->Header.Resource);
+
+            if (!skip_share_lock)
+                ExAcquireResourceExclusiveLite(ctx->fileref->fcb->Header.Resource, true);
+
             IoRemoveShareAccess(FileObject, &ctx->fileref->fcb->share_access);
+            InterlockedDecrement(&ctx->fileref->fcb->open_count);
+
+            if (!skip_share_lock)
+                ExReleaseResourceLite(ctx->fileref->fcb->Header.Resource);
 
             free_fileref(ctx->fileref);
             do_rollback(ctx->Vcb, &rollback);
@@ -4172,7 +4240,9 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         goto end;
     }
 
-    if (fileref->open_count > 0) {
+    ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
+
+    if (fileref->fcb->open_count > 0) {
         oplock_context* ctx;
         bool is_batch_oplock = false, is_handle_oplock = false;
 
@@ -4181,6 +4251,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
 
         if (!NT_SUCCESS(Status) && Status != STATUS_SHARING_VIOLATION) {
             WARN("IoCheckShareAccess failed, returning %08lx\n", Status);
+            ExReleaseResourceLite(fileref->fcb->Header.Resource);
             goto end;
         }
 
@@ -4193,6 +4264,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
 
                 if (!is_handle_oplock) {
                     TRACE("IoCheckShareAccess failed, returned %08lx\n", Status);
+                    ExReleaseResourceLite(fileref->fcb->Header.Resource);
                     goto end;
                 }
             }
@@ -4202,6 +4274,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         if (!ctx) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
+            ExReleaseResourceLite(fileref->fcb->Header.Resource);
             goto end;
         }
 
@@ -4221,6 +4294,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         }
 
         if (Status == STATUS_PENDING) {
+            ExReleaseResourceLite(fileref->fcb->Header.Resource);
             *opctx = ctx;
             return Status;
         }
@@ -4233,12 +4307,14 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
             else
                 WARN("FsRtlCheckOplock returned %08lx\n", Status);
 
+            ExReleaseResourceLite(fileref->fcb->Header.Resource);
             goto end;
         }
 
         if (is_batch_oplock || is_handle_oplock) {
             if (Status == STATUS_OPLOCK_BREAK_IN_PROGRESS) {
                 Status = STATUS_SHARING_VIOLATION;
+                ExReleaseResourceLite(fileref->fcb->Header.Resource);
                 goto end;
             }
 
@@ -4247,6 +4323,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
                                         false);
             if (!NT_SUCCESS(Status)) {
                 TRACE("IoCheckShareAccess failed, returning %08lx\n", Status);
+                ExReleaseResourceLite(fileref->fcb->Header.Resource);
                 goto end;
             }
         }
@@ -4255,10 +4332,17 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     } else
         IoSetShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
 
+    InterlockedIncrement(&fileref->fcb->open_count);
+    ExReleaseResourceLite(fileref->fcb->Header.Resource);
+
     Status = open_file3(Vcb, Irp, *granted_access, fileref, rollback);
 
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
         IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
+        InterlockedDecrement(&fileref->fcb->open_count);
+        ExReleaseResourceLite(fileref->fcb->Header.Resource);
+    }
 
 end:
     if (!NT_SUCCESS(Status))
