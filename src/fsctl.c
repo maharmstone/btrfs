@@ -5050,7 +5050,7 @@ static NTSTATUS fsctl_oplock(device_extension* Vcb, PIRP* Pirp) {
                     oplock_count = FsRtlAreThereCurrentFileLocks(&fcb->lock);
             }
         } else
-            oplock_count = fileref->open_count;
+            oplock_count = fcb->open_count;
     }
 
     if ((fsctl == FSCTL_REQUEST_FILTER_OPLOCK || fsctl == FSCTL_REQUEST_BATCH_OPLOCK ||
