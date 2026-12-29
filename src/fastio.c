@@ -334,7 +334,8 @@ static NTSTATUS __stdcall fast_io_acquire_for_ccflush(PFILE_OBJECT FileObject, P
     if (!fcb)
         return STATUS_INVALID_PARAMETER;
 
-    ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
+    // starve exclusive waiters, as in acquire_for_lazy_write
+    ExAcquireSharedStarveExclusive(&fcb->Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
     IoSetTopLevelIrp((PIRP)FSRTL_CACHE_TOP_LEVEL_IRP);
@@ -365,6 +366,12 @@ _Function_class_(FAST_IO_WRITE)
 static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait, ULONG LockKey, PVOID Buffer, PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
     fcb* fcb = FileObject->FsContext;
     bool ret;
+
+    // If Cc is throttling, FsRtlCopyWrite would block until the lazy writer drains dirty pages -
+    // while we hold tree_lock. If do_flush is queued for it exclusively, the lazy writer can't get
+    // it shared, and nothing moves. Fall back to the IRP path, which throttles without the lock.
+    if (!CcCanIWrite(FileObject, Length, false, false))
+        return false;
 
     FsRtlEnterFileSystem();
 

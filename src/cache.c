@@ -25,7 +25,10 @@ static BOOLEAN __stdcall acquire_for_lazy_write(PVOID Context, BOOLEAN Wait) {
 
     TRACE("(%p, %u)\n", Context, Wait);
 
-    if (!ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, Wait))
+    // Writers holding tree_lock shared may be waiting in CcCanIWrite for us to drain dirty pages.
+    // If do_flush is queued for tree_lock exclusively, a plain shared acquire would wait behind it,
+    // which deadlocks (#345, #822) - so jump the queue.
+    if (!ExAcquireSharedStarveExclusive(&fcb->Vcb->tree_lock, Wait))
         return false;
 
     if (!ExAcquireResourceExclusiveLite(fcb->Header.Resource, Wait)) {
