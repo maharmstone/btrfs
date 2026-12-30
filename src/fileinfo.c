@@ -3833,6 +3833,13 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
         goto end;
     }
 
+    // file has been deleted, and has no other links apart from possibly the one we're about to overwrite
+    if (!fileref->dc && (IsListEmpty(&fcb->hardlinks) ||
+        (oldfileref && oldfileref->fcb == fcb && fcb->hardlinks.Flink->Flink == &fcb->hardlinks))) {
+        Status = STATUS_FILE_CLOSED;
+        goto end;
+    }
+
     if (oldfileref) {
         SeCaptureSubjectContext(&subjcont);
 
